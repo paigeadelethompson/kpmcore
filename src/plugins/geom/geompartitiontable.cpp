@@ -13,11 +13,60 @@
 #include "fs/filesystem.h"
 
 #include "util/report.h"
-#include "util/externalcommand.h"
 
 #include <KLocalizedString>
 
-// Not using libgeom here because commands are printed to user
+#include <libgeom.h>
+
+// Helper to issue gctl requests to avoid calling gpart
+static bool issueGpartCommand(Report& report, const char* verb, const QString& deviceNode, const QMap<QString, QVariant>& args)
+{
+    struct gctl_req *req = gctl_get_handle();
+    gctl_ro_param(req, "class", -1, "PART");
+    gctl_ro_param(req, "verb", -1, verb);
+
+    // deviceNode should be just the geom name, e.g., "ada0"
+    QString geomName = deviceNode;
+    if (geomName.startsWith(QLatin1String("/dev/")))
+        geomName.remove(0, 5);
+    
+    QByteArray geomNameBA = geomName.toLocal8Bit();
+    gctl_ro_param(req, "arg0", -1, geomNameBA.constData());
+
+    // Keep track of storage to ensure pointers stay valid
+    QList<QByteArray> byteArrays;
+    QList<off_t> offValues;
+    QList<int> intValues;
+
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        byteArrays << it.key().toLocal8Bit();
+        const char* name = byteArrays.last().constData();
+        
+        if (it.value().metaType().id() == QMetaType::QString) {
+            byteArrays << it.value().toString().toLocal8Bit();
+            gctl_ro_param(req, name, -1, byteArrays.last().constData());
+        } else if (it.key() == QLatin1String("start") || it.key() == QLatin1String("size")) {
+            offValues << static_cast<off_t>(it.value().toLongLong());
+            gctl_ro_param(req, name, sizeof(off_t), &offValues.last());
+        } else if (it.key() == QLatin1String("index")) {
+            intValues << it.value().toInt();
+            gctl_ro_param(req, name, sizeof(int), &intValues.last());
+        } else {
+            byteArrays << it.value().toString().toLocal8Bit();
+            gctl_ro_param(req, name, -1, byteArrays.last().constData());
+        }
+    }
+
+    const char *errstr = gctl_issue(req);
+    if (errstr != nullptr && errstr[0] != '\0') {
+        report.line() << xi18nc("@info:status", "Geom error: %1", QString::fromLocal8Bit(errstr));
+        gctl_free(req);
+        return false;
+    }
+
+    gctl_free(req);
+    return true;
+}
 
 GeomPartitionTable::GeomPartitionTable(const Device *d) :
     CoreBackendPartitionTable(),
@@ -80,11 +129,6 @@ static QLatin1String getPartitionType(FileSystem::Type t)
     return QLatin1String();
 }
 
-static inline bool isCommandSuccessful(ExternalCommand& cmd)
-{
-    return cmd.start(-1) && cmd.exitCode() == 0;
-}
-
 QString GeomPartitionTable::createPartition(Report& report, const Partition& partition)
 {
     if ( !(partition.roles().has(PartitionRole::Extended) || partition.roles().has(PartitionRole::Logical) || partition.roles().has(PartitionRole::Primary) ) ) {
@@ -95,71 +139,44 @@ QString GeomPartitionTable::createPartition(Report& report, const Partition& par
     bool isEBR = partition.roles().has(PartitionRole::Extended);
     QLatin1String type = isEBR ? QLatin1String("ebr") : getPartitionType(partition.fileSystem().type());
 
-    ExternalCommand createCommand(report, QStringLiteral("gpart"), {
-        QStringLiteral("add"),
-        QStringLiteral("-b"),
-        QString::number(partition.firstSector()),
-        QStringLiteral("-s"),
-        QString::number(partition.length()),
-        QStringLiteral("-t"),
-        type,
-        partition.devicePath()
-    } );
-    if (!isCommandSuccessful(createCommand)) {
-        report.line() << xi18nc("@info:progress", "Failed to add partition <filename>%1</filename> to device <filename>%2</filename>.", partition.deviceNode(), m_device->deviceNode());
+    QMap<QString, QVariant> args;
+    args[QStringLiteral("start")] = (qint64)partition.firstSector();
+    args[QStringLiteral("size")] = (qint64)partition.length();
+    args[QStringLiteral("type")] = QString(type);
 
-        return QString();
+    if (issueGpartCommand(report, "add", m_device->deviceNode(), args)) {
+        return partition.deviceNode(); 
     }
 
-    return QStringLiteral("/dev/") + createCommand.output().split(QChar::SpecialCharacter::Space)[0];
+    return QString();
 }
 
 bool GeomPartitionTable::deletePartition(Report& report, const Partition& partition)
 {
-    ExternalCommand deleteCommand(report, QStringLiteral("gpart"), {
-        QStringLiteral("delete"),
-        QStringLiteral("-i"),
-        QString::number(partition.number()),
-        partition.devicePath()
-    } );
-    bool success = isCommandSuccessful(deleteCommand);
+    QMap<QString, QVariant> args;
+    args[QStringLiteral("index")] = static_cast<int>(partition.number());
 
-    if (!success) {
-        report.line() << xi18nc("@info:progress", "Could not delete partition <filename>%1</filename>.", partition.devicePath());
-    }
-
-    return success;
+    return issueGpartCommand(report, "delete", m_device->deviceNode(), args);
 }
 
 bool GeomPartitionTable::updateGeometry(Report& report, const Partition& partition, qint64 sectorStart, qint64 sectorEnd)
 {
-    // update geometry is partition recreation
-    QLatin1String type;
-    if (partition.roles().has(PartitionRole::Extended))
-        type = QLatin1String("ebr");
-    else
-        type = getPartitionType(partition.fileSystem().type());
+    QMap<QString, QVariant> delArgs;
+    delArgs[QStringLiteral("index")] = static_cast<int>(partition.number());
 
-    ExternalCommand gpartCommand(report, QStringLiteral("gpart"), {
-        QStringLiteral("delete"),
-        QStringLiteral("-i"),
-        QString::number(partition.number()),
-        partition.devicePath()
-    } );
-    ExternalCommand createCommand(report, QStringLiteral("gpart"), {
-        QStringLiteral("add"),
-        QStringLiteral("-b"),
-        QString::number(sectorStart),
-        QStringLiteral("-s"),
-        QString::number(sectorEnd - sectorStart + 1),
-        QStringLiteral("-i"),
-        QString::number(partition.number()),
-        QStringLiteral("-t"),
-        type,
-        partition.devicePath()
-    } );
+    if (!issueGpartCommand(report, "delete", m_device->deviceNode(), delArgs))
+        return false;
 
-    return isCommandSuccessful(gpartCommand) && isCommandSuccessful(createCommand);
+    bool isEBR = partition.roles().has(PartitionRole::Extended);
+    QLatin1String type = isEBR ? QLatin1String("ebr") : getPartitionType(partition.fileSystem().type());
+
+    QMap<QString, QVariant> addArgs;
+    addArgs[QStringLiteral("start")] = (qint64)sectorStart;
+    addArgs[QStringLiteral("size")] = (qint64)(sectorEnd - sectorStart + 1);
+    addArgs[QStringLiteral("type")] = QString(type);
+    addArgs[QStringLiteral("index")] = static_cast<int>(partition.number());
+
+    return issueGpartCommand(report, "add", m_device->deviceNode(), addArgs);
 }
 
 bool GeomPartitionTable::clobberFileSystem(Report&, const Partition&)
@@ -169,33 +186,16 @@ bool GeomPartitionTable::clobberFileSystem(Report&, const Partition&)
 
 bool GeomPartitionTable::resizeFileSystem(Report& report, const Partition& partition, qint64 newLength)
 {
-    // Nobody calls this function?
+    QMap<QString, QVariant> args;
+    args[QStringLiteral("index")] = static_cast<int>(partition.number());
+    args[QStringLiteral("size")] = (qint64)newLength;
 
-    Q_UNUSED(report)
-    Q_UNUSED(partition)
-    Q_UNUSED(newLength)
-
-    return false;
-
-    /*
-    ExternalCommand gpartCommand(report, QStringLiteral("gpart"), {
-        QStringLiteral("resize"),
-        QStringLiteral("-i"),
-        QString::number(partition.number()),
-        QStringLiteral("-s"),
-        QString::number(newLength),
-        partition.devicePath()
-    } );
-    return isCommandSuccessful(gpartCommand);
-    */
+    return issueGpartCommand(report, "resize", m_device->deviceNode(), args);
 }
 
 FileSystem::Type GeomPartitionTable::detectFileSystemBySector(Report&, const Device&, qint64)
 {
-    // Return unknown as for now, this should be detected at backend?
-
-    FileSystem::Type type = FileSystem::Type::Unknown;
-    return type;
+    return FileSystem::Type::Unknown;
 }
 
 bool GeomPartitionTable::setPartitionSystemType(Report& report, const Partition& partition)
@@ -204,35 +204,23 @@ bool GeomPartitionTable::setPartitionSystemType(Report& report, const Partition&
     if (partitionType.isEmpty()) {
         partitionType = getPartitionType(partition.fileSystem().type());
     }
-    //else
-    //    partitionType.prepend(QStringLiteral("!"));
     if (partitionType.isEmpty())
         return true;
 
-    ExternalCommand gpartCommand(report, QStringLiteral("gpart"), {
-        QStringLiteral("modify"),
-        QStringLiteral("-i"),
-        QString::number(partition.number()),
-        QStringLiteral("-t"),
-        partitionType,
-        partition.devicePath()
-    } );
-    return gpartCommand.run(-1) && gpartCommand.exitCode() == 0;
+    QMap<QString, QVariant> args;
+    args[QStringLiteral("index")] = static_cast<int>(partition.number());
+    args[QStringLiteral("type")] = partitionType;
+
+    return issueGpartCommand(report, "modify", m_device->deviceNode(), args);
 }
 
 bool GeomPartitionTable::setPartitionLabel(Report& report, const Partition& partition, const QString& label)
 {
-    if (label.isEmpty())
-        return true;
-    ExternalCommand gpartCommand(report, QStringLiteral("gpart"), {
-        QStringLiteral("modify"),
-        QStringLiteral("-i"),
-        QString::number(partition.number()),
-        QStringLiteral("-l"),
-        label,
-        partition.devicePath()
-    } );
-    return gpartCommand.run(-1) && gpartCommand.exitCode() == 0;
+    QMap<QString, QVariant> args;
+    args[QStringLiteral("index")] = static_cast<int>(partition.number());
+    args[QStringLiteral("label")] = label;
+
+    return issueGpartCommand(report, "modify", m_device->deviceNode(), args);
 }
 
 QString GeomPartitionTable::getPartitionUUID(Report&, const Partition&)

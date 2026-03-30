@@ -28,6 +28,18 @@
 #include <KLocalizedString>
 #include <KPluginFactory>
 
+#ifdef Q_OS_FREEBSD
+#include <sys/disk.h>
+#include <sys/ioctl.h>
+#include <sys/param.h>
+#include <sys/sysctl.h>
+#include <sys/vmmeter.h>
+#include <vm/vm_param.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 K_PLUGIN_CLASS_WITH_JSON(GeomBackend, "pmgeombackendplugin.json")
 
 static void forEachGeom(gmesh* mesh, const char* klass, const std::function<bool(ggeom*)>& f)
@@ -73,13 +85,25 @@ QList<DiskDevice*> GeomBackend::geomScan(bool includeLoopback, const QString& de
             if(!deviceFileName.isEmpty() && deviceFileName != geomName)
                 continue;
 
-            // No providers -> geom is being destroyed
-            if (LIST_EMPTY(&geom->lg_provider))
-                continue;
-
             gprovider* geomProvider = geom->lg_provider.lh_first;
             qint64 sectors = 0;
             qint64 sectorSize = geomProvider->lg_sectorsize;
+            qint64 mediaSize = 0;
+
+#ifdef Q_OS_FREEBSD
+            int fd = ::open((QStringLiteral("/dev/") + geomName).toLocal8Bit().constData(), O_RDONLY);
+            if (fd >= 0) {
+                if (::ioctl(fd, DIOCGMEDIASIZE, &mediaSize) == 0 && ::ioctl(fd, DIOCGSECTORSIZE, &sectorSize) == 0) {
+                    sectors = mediaSize / sectorSize;
+                }
+                ::close(fd);
+            }
+#endif
+
+            if (sectors == 0) {
+                sectors = geomProvider->lg_mediasize / sectorSize;
+            }
+
             QString diskName;
 
             gconfig* geomConfig = nullptr;
@@ -105,7 +129,7 @@ QList<DiskDevice*> GeomBackend::geomScan(bool includeLoopback, const QString& de
             QString icon;
             if (isMemory)
                 icon = QStringLiteral("memory");
-            devs[geomName] = new DiskDevice(diskName, deviceNode, sectorSize, sectors, icon);
+            devs[geomName] = new DiskDevice(diskName, QStringLiteral("/dev/") + geomName, sectorSize, sectors, icon);
 
             if(!deviceFileName.isEmpty())
                 goto loopEnd;
@@ -113,7 +137,7 @@ QList<DiskDevice*> GeomBackend::geomScan(bool includeLoopback, const QString& de
     }
 loopEnd:
 
-    forEachGeom(&geomMesh, "PART", [&deviceFileName, &devs, this](auto* geom) {
+    forEachGeom(&geomMesh, "PART", [&deviceFileName, &devs, this](ggeom* geom) {
         QString geomName = QString::fromLocal8Bit(geom->lg_name);
         if(!deviceFileName.isEmpty() && deviceFileName != geomName)
             return true;
@@ -200,6 +224,31 @@ loopEnd:
                 // FIXME: This isn't right but it works!
                 else if (partitionType == QStringLiteral("freebsd-swap")) {
                     type = FileSystem::Type::FreeBSDSwap;
+#ifdef Q_OS_FREEBSD
+                    int nswap = 0;
+                    size_t sz = sizeof(int);
+                    if (::sysctlbyname("vm.nswapdev", &nswap, &sz, NULL, 0) == 0 && nswap > 0) {
+                        struct xswdev *sw = (struct xswdev *)malloc(nswap * sizeof(*sw));
+                        if (sw) {
+                            sz = nswap * sizeof(*sw);
+                            if (::sysctlbyname("vm.swap_info", sw, &sz, NULL, 0) == 0) {
+                                for (int i = 0; i < nswap; i++) {
+                                    char *name = ::devname(sw[i].xsw_dev, S_IFCHR);
+                                    if (name) {
+                                        QString devName = QString::fromLocal8Bit(name);
+                                        if (!devName.startsWith(QLatin1String("/dev/")))
+                                            devName.prepend(QLatin1String("/dev/"));
+                                        if (devName == QFileInfo(partitionNode).canonicalFilePath()) {
+                                            mounted = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            free(sw);
+                        }
+                    }
+#else
                     QFileInfo kernelPath(partitionNode);
                     ExternalCommand cmd(QStringLiteral("swapctl"), {QStringLiteral("-l")});
                     if (cmd.run(-1) && cmd.exitCode() == 0) {
@@ -214,6 +263,7 @@ loopEnd:
                             }
                         }
                     }
+#endif
                 }
                 else if (partitionType == QStringLiteral("linux-swap")) {
                     type = FileSystem::Type::LinuxSwap;

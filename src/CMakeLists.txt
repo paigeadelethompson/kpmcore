@@ -32,6 +32,11 @@ set(kpmcore_SRCS
 ki18n_wrap_ui(kpmcore_SRCS ${gui_UIFILES})
 
 add_library(kpmcore SHARED ${kpmcore_SRCS})
+
+if (CMAKE_SYSTEM_NAME MATCHES "FreeBSD")
+    find_library(UTIL_LIBRARY util)
+endif()
+
 target_link_libraries( kpmcore PUBLIC
     Qt6::Core
     PRIVATE
@@ -41,6 +46,7 @@ target_link_libraries( kpmcore PUBLIC
     KF6::I18n
     KF6::CoreAddons
     KF6::WidgetsAddons
+    ${UTIL_LIBRARY}
 )
 generate_export_header(kpmcore
     BASE_NAME LIBKPMCORE
